@@ -107,7 +107,7 @@ def test_party_refresh_arms_the_pending_flag(monkeypatch):
         gp.patch_party_refresh(data, [[0, 0x100, 0]])
     finally:
         gp.set_cave_references([])
-    assert bytes.fromhex("b001") in data[:64]  # mov al, 1
+    assert bytes.fromhex("b078") in data[:64]  # mov al, REFRESH_DELAY
     assert bytes.fromhex("83f81f") in data[:64]  # cmp eax, FINISH_WAIT
 
 

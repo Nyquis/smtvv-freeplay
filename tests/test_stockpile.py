@@ -59,7 +59,7 @@ def test_step_hook_arms_refresh_at_finish_wait():
         refresh_pending=0x140101000,
     )
     assert bytes.fromhex("83f81f") in code  # cmp eax, FINISH_WAIT
-    assert bytes.fromhex("b001") in code  # mov al, 1
+    assert bytes.fromhex("b078") in code  # mov al, REFRESH_DELAY
 
 
 def test_bulk_restore_writes_counts_and_flags():

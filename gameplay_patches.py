@@ -308,7 +308,8 @@ def patch_magatsuhi(
 # ---------------------------------------------------------------------------
 # Party Refresh: restore the party's HP/MP after each battle
 # ---------------------------------------------------------------------------
-REFRESH_PENDING = 0x1549A9A1E  # set at FINISH_WAIT, consumed on the field
+REFRESH_PENDING = 0x1549A9904  # field updates before the heal
+REFRESH_DELAY = 120  # match Autosave: let the battle write its results back
 
 
 def patch_party_refresh(data: bytearray, caves: list[list[int]]) -> int:
@@ -318,7 +319,7 @@ def patch_party_refresh(data: bytearray, caves: list[list[int]]) -> int:
         a.raw("0F B6 81" + struct.pack("<I", BTL_NEXTSTEP_OFF).hex())
         a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
         a.j8("75", "done")
-        a.raw("B0 01")._rel("88 05", REFRESH_PENDING)  # mov [pending], 1
+        a.raw("B0" + f"{REFRESH_DELAY:02x}")._rel("88 05", REFRESH_PENDING)
         a.label("done")
         a.raw("C3")
         return a
@@ -340,12 +341,18 @@ def patch_refresh_field_tick(
 
     def build(a):
         a.raw("50")  # push rax (also aligns the stack)
-        a.call(prev)
         a._rel("8A 05", REFRESH_PENDING)  # mov al, [pending]
-        a.raw("84 C0").je("done")
-        a.raw("B0 00")._rel("88 05", REFRESH_PENDING)  # mov [pending], 0
+        a.raw("84 C0").je("go")  # not armed
+        a.raw("FE C8")  # dec al
+        a._rel("88 05", REFRESH_PENDING)  # mov [pending], al
+        a.j8("75", "go")
+        # Keep the movement-tick arguments across the cure, then run the
+        # previous target first so Autosave saves the healed state.
+        a.raw("51 52 4150 4151")
         a.call(party_cure_va)
-        a.label("done")
+        a.raw("4159 4158 5A 59")
+        a.label("go")
+        a.call(prev)
         a.raw("58 C3")  # pop rax; ret
         return a
 

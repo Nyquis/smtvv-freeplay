@@ -41,6 +41,7 @@ from gameplay_patches import (
     ITEM_GET_MAX_ORIG,
     ITEM_GET_NUM,
     ITEM_GET_NUM_ORIG,
+    REFRESH_DELAY,
     SETNEXTSTEP_ORIG,
     SETNEXTSTEP_THUNKS,
 )
@@ -141,19 +142,19 @@ def _bulk_restore(
     a.label("loop")
     a.raw("FF C6")  # inc esi
     a.raw("81 FE" + u32(id_max))
-    a.ja("done")
+    a.j8("77", "done")
     a.raw("0F B6 0C 37")  # movzx ecx, byte [rdi+rsi]
-    a.raw("85 C9").je("loop")
+    a.raw("85 C9").j8("74", "loop")
     a.raw("41 0F B6 04 30")  # movzx eax, byte [r8+rsi]
     a.raw("01 C8")  # add eax, ecx
     a.raw("83 F8 63")  # cmp eax, STOCK_MAX
     a.j8("76", "store")
-    a.raw("B8 63 00 00 00")  # mov eax, STOCK_MAX
+    a.raw("6A 63 58")  # push STOCK_MAX; pop rax
     a.label("store")
     a.raw("41 88 04 30")  # mov byte [r8+rsi], al
     a.raw("80 0C 32 02")  # or byte [rdx+rsi], 2
     a.raw("C6 04 37 00")  # mov byte [rdi+rsi], 0
-    a.jmp("loop")
+    a.j8("EB", "loop")
     a.label("done")
     a.raw("48 83 C4 20 5F 5E 5B C3")  # add rsp,20h; pop rdi/rsi/rbx; ret
     return a.build()
@@ -177,7 +178,7 @@ def _step_code(
     if prev is not None:
         a.call(prev)
     a.raw("0F B6 83" + u32(BTL_NEXTSTEP_OFF))  # movzx eax, m_NextStep
-    a.raw(f"83 F8 {BTL_STEP_PRE:02x}").jne("end")
+    a.raw(f"83 F8 {BTL_STEP_PRE:02x}").j8("75", "end")
 
     # PRE: restore anything a previous battle left set aside, then take the
     # excess out of the real inventory.
@@ -189,32 +190,32 @@ def _step_code(
     a.ja("active")
     a._rel("48 8D 05", limits_va)  # lea rax, [limits]
     a.raw("0F B6 3C 30")  # movzx edi, byte [rax+rsi]
-    a.raw("85 FF").je("snap")
+    a.raw("85 FF").j8("74", "snap")
     a.raw("89 F1").call(item_get_num)  # eax = real count
     a.raw("29 F8")  # sub eax, edi
-    a.jle("zero")
+    a.j8("7E", "zero")
     a._rel("48 8D 0D", hidden_va)  # lea rcx, [hidden]
     a.raw("88 04 31")  # mov [rcx+rsi], al
     a.raw("89 C2")  # mov edx, eax
     a.raw("89 F1").call(item_erase)  # ItemErase(id, extra)
-    a.jmp("snap")
+    a.j8("EB", "snap")
     a.label("zero")
     a._rel("48 8D 0D", hidden_va)
     a.raw("C6 04 31 00")
-    a.jmp("snap")
+    a.j8("EB", "snap")
 
     a.label("active")
     a.raw("B0 01")._rel("88 05", active_va)
-    a.jmp("done")
+    a.j8("EB", "done")
 
     # End steps: add the set-aside stock back in one tight loop.
     a.label("end")
     a.raw(f"83 F8 {BTL_STEP_END_EVENT:02x}")
-    a._rel("0F 82", "done")
+    a.j8("72", "done")
     if refresh_pending:
         a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
-        a.jne("no_refresh")
-        a.raw("B0 01")._rel("88 05", refresh_pending)
+        a.j8("75", "no_refresh")
+        a.raw("B0" + f"{REFRESH_DELAY:02x}")._rel("88 05", refresh_pending)
         a.label("no_refresh")
     a.call(restore_hidden)
     a.raw("31 C0")._rel("88 05", active_va)
