@@ -17,14 +17,12 @@ the camp item list widget with its "count == max" colour check turned into
 "count >= max".
 
 When a battle enters E_BTL_STEP_PRE, the stock above each item's normal limit
-is taken out of the real inventory with ItemErase and recorded; until the
-battle reaches E_BTL_STEP_END_EVENT, ItemGetMaxNum reports the normal limit to
-the battle menus. At the end steps the set-aside stock is added back with
-ItemGet in small windows, so one window cannot stall the victory transition.
-Because the real inventory is capped for the whole battle, every consume check
-sees the per-battle allowance instead of only the UI counter. Leftovers from a
-battle that ended without its end step are restored at the next PRE, so they
-cannot be lost.
+is recorded as an excess amount. While the battle runs, ItemGetNum reports the
+real count minus that excess and ItemIsGotten reports false when the visible
+count reaches zero, so the battle menus hide the item at 0 without moving the
+real stack. At the end steps the excess is dropped, so the camp menus see the
+real stock again. Leftovers from a battle that ended without its end step are
+recomputed at the next PRE.
 """
 
 from __future__ import annotations
@@ -37,14 +35,13 @@ from code_caves import Asm, _jmp_site, _place, off, va
 from gameplay_patches import (
     BTL_NEXTSTEP_OFF,
     BTL_STEP_END_EVENT,
-    BTL_STEP_FINISH_WAIT,
     BTL_STEP_PRE,
-    ITEM_GET,
     ITEM_GET_MAX,
     ITEM_GET_MAX_ORIG,
     ITEM_GET_NUM,
     ITEM_GET_NUM_ORIG,
-    ITEM_GET_ORIG,
+    ITEM_IS_GOTTEN,
+    ITEM_IS_GOTTEN_ORIG,
     SETNEXTSTEP_ORIG,
     SETNEXTSTEP_THUNKS,
 )
@@ -65,10 +62,7 @@ ITEM_ERASE = 0x140ACE740
 
 STOCK_ACTIVE = 0x1549A9900   # spare zeroed bytes in a writable section page
 STOCK_LAST_ID = 0x1549A9908  # item ID of the latest ItemGetMaxNum call
-STOCK_HIDDEN = 0x1549A9910   # u8 per item ID, 0..ID_MAX, one zero pad byte
-STOCK_WINDOW = 17            # item IDs restored per end step
-STOCK_WINDOWS = BTL_STEP_FINISH_WAIT - BTL_STEP_END_EVENT + 1
-STOCK_LAST_END = 1 + STOCK_WINDOWS * STOCK_WINDOW
+STOCK_EXCESS = 0x1549A9910   # u8 per item ID: real stock above the normal limit
 # Item menu code that fills each list row from ItemGetMaxNum / ItemGetNum
 # (unpacked at run time, so only its address range is used).
 ITEM_MENU_ROWS = (0x147A95A40, 0x147A95C00)
@@ -134,37 +128,20 @@ def _step_code(
     base_va: int,
     prev: int | None,
     limits_va: int,
-    hidden_va: int,
     active_va: int,
+    excess_va: int,
     id_max: int,
-    item_get: int,
     item_get_num: int,
-    item_erase: int,
 ) -> bytes:
-    """SetNextStep hook: set the excess aside at PRE, restore it in windows."""
+    """SetNextStep hook: record the excess at PRE and stop hiding at the end."""
     a = Asm(base_va)
-    a.raw("53 56 57 48 83 EC 20 48 89 CB")  # push rbx/rsi/rdi; sub rsp,20h
+    a.raw("53 56 57 48 83 EC 20 48 89 CB")  # push rbx/rsi/rdi; sub rsp,20h; mov rbx,rcx
     if prev is not None:
         a.call(prev)
     a.raw("0F B6 83" + u32(BTL_NEXTSTEP_OFF))  # movzx eax, m_NextStep
     a.raw(f"83 F8 {BTL_STEP_PRE:02x}").jne("end")
 
-    # PRE: restore anything a previous battle left set aside.
-    a.raw("31 F6")  # xor esi, esi
-    a.label("restore")
-    a.raw("FF C6")  # inc esi
-    a.raw("81 FE" + u32(id_max))
-    a.ja("snapshot")
-    a._rel("48 8D 0D", hidden_va)  # lea rcx, [hidden]
-    a.raw("0F B6 14 31")  # movzx edx, byte [rcx+rsi]
-    a.raw("85 D2").je("restore")
-    a.raw("89 F1").call(item_get)  # mov ecx, esi; ItemGet(id, count)
-    a._rel("48 8D 0D", hidden_va)
-    a.raw("C6 04 31 00")  # mov byte [rcx+rsi], 0
-    a.jmp("restore")
-
-    # PRE: take the excess out of the real inventory.
-    a.label("snapshot")
+    # PRE: record real stock minus the normal carry limit.
     a.raw("31 F6")  # xor esi, esi
     a.label("snap")
     a.raw("FF C6")  # inc esi
@@ -175,61 +152,92 @@ def _step_code(
     a.raw("85 FF").je("snap")
     a.raw("89 F1").call(item_get_num)  # eax = real count
     a.raw("29 F8")  # sub eax, edi
-    a.jle("zero")
-    a._rel("48 8D 0D", hidden_va)
-    a.raw("88 04 31")  # mov [hidden+rsi], al
-    a.raw("89 C2")  # mov edx, eax
-    a.raw("89 F1").call(item_erase)  # ItemErase(id, extra)
-    a.jmp("snap")
-    a.label("zero")
-    a._rel("48 8D 0D", hidden_va)
-    a.raw("C6 04 31 00")
+    a.j8("79", "store")  # jns store
+    a.raw("31 C0")  # xor eax, eax
+    a.label("store")
+    a._rel("48 8D 0D", excess_va)  # lea rcx, [excess]
+    a.raw("88 04 31")  # mov [rcx+rsi], al
     a.jmp("snap")
 
     a.label("active")
     a.raw("B0 01")._rel("88 05", active_va)
     a.jmp("done")
 
-    # End steps: restore one ID window per step. Spreading the ItemGet calls
-    # over END_EVENT..FINISH_WAIT avoids one large hitch during the victory
-    # transition; a skipped window falls back to the next PRE restore.
+    # End steps: stop hiding. The real stock was never moved.
     a.label("end")
     a.raw(f"83 F8 {BTL_STEP_END_EVENT:02x}")
     a._rel("0F 82", "done")
-    a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
-    a._rel("0F 87", "done")  # past the last battle step
-    a.raw(f"83 E8 {BTL_STEP_END_EVENT:02x}")  # sub eax, END_EVENT
-    a.raw("6B C0 " + f"{STOCK_WINDOW:02x}")  # imul eax, eax, window
-    a.raw("8D 70 01")  # lea esi, [rax+1]
-    a.raw("8D 7E " + f"{STOCK_WINDOW:02x}")  # lea edi, [rsi+window]
-    a.label("restore_end")
-    a.raw("39 FE")  # cmp esi, edi
-    a._rel("0F 83", "cleared")
-    a._rel("48 8D 0D", hidden_va)
-    a.raw("0F B6 14 31")  # movzx edx, byte [hidden+rsi]
-    a.raw("85 D2").je("restore_next")
-    a.raw("89 F1").call(item_get)
-    a._rel("48 8D 0D", hidden_va)
-    a.raw("C6 04 31 00")  # clear hidden entry
-    a.label("restore_next")
-    a.raw("FF C6")  # inc esi
-    a.jmp("restore_end")
-    a.label("cleared")
-    # At FINISH_WAIT the last window ends at STOCK_LAST_END. Re-run the same
-    # loop from ID 1 once to catch any window that was skipped; the second
-    # pass ends at id_max+1 and falls through to clearing the active flag.
-    a.raw("81 FE" + u32(STOCK_LAST_END))
-    a.j8("75", "clear_active")
-    a.raw("6A 01 5E")  # push 1; pop rsi
-    a.raw("BF" + u32(id_max + 1))  # mov edi, id_max+1
-    a.j8("EB", "restore_end")
-    a.label("clear_active")
-    a.raw("31 C0")._rel("88 05", active_va)  # mov byte [active], al
+    a.raw("31 C0")._rel("88 05", active_va)
 
     a.label("done")
     a.raw("48 83 C4 20 5F 5E 5B C3")
     return a.build()
 
+
+def _getnum_hook(
+    base_va: int,
+    active_va: int,
+    limits_va: int,
+    excess_va: int,
+    id_max: int,
+    item_get_num: int,
+) -> bytes:
+    """Battle ItemGetNum: real count minus the recorded excess, never below 0."""
+    a = Asm(base_va)
+    a.raw("53 48 83 EC 20 89 CB")  # push rbx; sub rsp,20h; mov ebx,ecx
+    a._rel("8A 05", active_va).raw("84 C0").je("original")
+    a.raw("81 FB" + u32(id_max))
+    a.j8("77", "original")
+    a._rel("48 8D 05", limits_va)
+    a.raw("80 3C 18 00")  # cmp byte [rax+rbx], 0
+    a.j8("74", "original")
+    a.raw("89 D9").call(item_get_num)
+    a._rel("48 8D 15", excess_va)
+    a.raw("0F B6 0C 1A")  # movzx ecx, byte [rdx+rbx]
+    a.raw("29 C8")  # sub eax, ecx
+    a.j8("79", "done")  # jns done
+    a.raw("31 C0")
+    a.jmp("done")
+    a.label("original")
+    a.raw("89 D9").call(item_get_num)
+    a.label("done")
+    a.raw("48 83 C4 20 5B C3")
+    return a.build()
+
+
+def _isgotten_hook(
+    base_va: int,
+    active_va: int,
+    limits_va: int,
+    excess_va: int,
+    id_max: int,
+    item_get_num: int,
+    item_is_gotten: int,
+) -> bytes:
+    """Battle ItemIsGotten: false once the visible count reaches zero."""
+    a = Asm(base_va)
+    a.raw("53 48 83 EC 20 89 CB")  # push rbx; sub rsp,20h; mov ebx,ecx
+    a._rel("8A 05", active_va).raw("84 C0").je("original")
+    a.raw("81 FB" + u32(id_max))
+    a.j8("77", "original")
+    a._rel("48 8D 05", limits_va)
+    a.raw("80 3C 18 00")  # cmp byte [rax+rbx], 0
+    a.j8("74", "original")
+    a.raw("89 D9").call(item_get_num)
+    a._rel("48 8D 15", excess_va)
+    a.raw("0F B6 0C 1A")  # movzx ecx, byte [rdx+rbx]
+    a.raw("29 C8")  # sub eax, ecx
+    a.j8("7E", "false")  # jle false
+    a.raw("B0 01")  # mov al, 1
+    a.jmp("done")
+    a.label("false")
+    a.raw("31 C0")
+    a.jmp("done")
+    a.label("original")
+    a.raw("89 D9").call(item_is_gotten)
+    a.label("done")
+    a.raw("48 83 C4 20 5B C3")
+    return a.build()
 
 def patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                      orig: dict[int, int], side: list[list[int]]) -> int | None:
@@ -259,14 +267,12 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
         if data[off(t) : off(t) + 5] != MAX_THUNK_ORIG:
             return None
     for fn, expected in (
-        (ITEM_GET, ITEM_GET_ORIG),
         (ITEM_GET_NUM, ITEM_GET_NUM_ORIG),
         (ITEM_GET_MAX, ITEM_GET_MAX_ORIG),
+        (ITEM_IS_GOTTEN, ITEM_IS_GOTTEN_ORIG),
     ):
         if data[off(fn) : off(fn) + 5] != expected:
             return None
-    if data[off(ITEM_ERASE)] != 0xE9:
-        return None
     for slot, thunk in MAX_SLOTS:
         if struct.unpack_from("<Q", data, _file_off(data, slot))[0] != thunk:
             return None
@@ -276,6 +282,12 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
     if id_max <= 0:
         return None
     limits = bytes(orig.get(i, 0) for i in range(id_max + 1))
+    num_orig = ITEM_GET_NUM + 5 + struct.unpack_from(
+        "<i", data, off(ITEM_GET_NUM) + 1
+    )[0]
+    gotten_orig = ITEM_IS_GOTTEN + 5 + struct.unpack_from(
+        "<i", data, off(ITEM_IS_GOTTEN) + 1
+    )[0]
 
     # Reserve the limits table before the hooks so both the battle and menu
     # hooks can read it. It is read-only data in the code cave.
@@ -287,9 +299,8 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
         data, cave_off, cave_end, limits, base_va=limits_va, check_refs=True
     )
 
-    # SetNextStep: at PRE take the stock above each item's normal limit out of
-    # the real inventory; at the end steps add it back.
-    erase_va = item_erase_va()
+    # SetNextStep: record the stock above each item's normal limit at PRE and
+    # stop hiding it at the end steps.
     if gameplay_patches.DEFER_SETNEXTSTEP:
         dest = va(cave_off)
         cave_off = _place(
@@ -300,12 +311,10 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                 dest,
                 None,
                 limits_va,
-                STOCK_HIDDEN,
                 STOCK_ACTIVE,
+                STOCK_EXCESS,
                 id_max,
-                ITEM_GET,
-                ITEM_GET_NUM,
-                erase_va,
+                num_orig,
             ),
         )
         gameplay_patches.DEFERRED_STEPS["stockpile"] = dest
@@ -321,15 +330,47 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                     dest,
                     prev,
                     limits_va,
-                    STOCK_HIDDEN,
                     STOCK_ACTIVE,
+                    STOCK_EXCESS,
                     id_max,
-                    ITEM_GET,
-                    ITEM_GET_NUM,
-                    erase_va,
+                    num_orig,
                 ),
             )
             _jmp_site(data, t, dest, 5)
+
+    # Battle count and "gotten" queries see the stock above the limit hidden.
+    getnum_va = va(cave_off)
+    cave_off = _place(
+        data,
+        cave_off,
+        cave_end,
+        _getnum_hook(
+            getnum_va,
+            STOCK_ACTIVE,
+            limits_va,
+            STOCK_EXCESS,
+            id_max,
+            num_orig,
+        ),
+    )
+    _jmp_site(data, ITEM_GET_NUM, getnum_va, 5)
+
+    gotten_va = va(cave_off)
+    cave_off = _place(
+        data,
+        cave_off,
+        cave_end,
+        _isgotten_hook(
+            gotten_va,
+            STOCK_ACTIVE,
+            limits_va,
+            STOCK_EXCESS,
+            id_max,
+            num_orig,
+            gotten_orig,
+        ),
+    )
+    _jmp_site(data, ITEM_IS_GOTTEN, gotten_va, 5)
 
     # ItemGetMaxNum body: remember which item was asked for, and let the
     # game's carry checks see the stock limit for items with a normal limit.

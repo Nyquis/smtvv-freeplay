@@ -338,7 +338,7 @@ def _scratch_regions() -> list[tuple[str, int, int]]:
     return [
         ("STOCK_ACTIVE", stockpile.STOCK_ACTIVE, 1),
         ("STOCK_LAST_ID", stockpile.STOCK_LAST_ID, 4),
-        ("STOCK_HIDDEN", stockpile.STOCK_HIDDEN, stockpile.ID_MAX + 2),
+        ("STOCK_EXCESS", stockpile.STOCK_EXCESS, stockpile.ID_MAX + 1),
         ("AUTOSAVE_PENDING", autosave.AUTOSAVE_PENDING, 4),
         ("AUTOSAVE_COUNT", autosave.AUTOSAVE_COUNT, 4),
         ("AUTOSAVE_RESULT", autosave.AUTOSAVE_RESULT, 1),

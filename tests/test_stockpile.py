@@ -21,45 +21,59 @@ def _call_targets(code: bytes, base: int) -> set[int]:
     return targets
 
 
-def test_step_hook_sets_aside_and_restores():
+def test_step_hook_records_excess_at_pre():
     base = 0x140100000
     code = stockpile._step_code(
         base,
         0x140200000,  # original SetNextStep
         0x140300000,  # limits table
-        0x140400000,  # hidden table
         0x140500000,  # active flag
-        135,  # last item ID
-        0x140600000,  # ItemGet
-        0x140700000,  # ItemGetNum
-        0x140800000,  # ItemErase
+        0x140400000,  # excess table
+        81,  # last battle item ID
+        0x140700000,  # original ItemGetNum
     )
     calls = _call_targets(code, base)
     assert 0x140200000 in calls
-    assert 0x140600000 in calls
     assert 0x140700000 in calls
-    assert 0x140800000 in calls
-    # One restore loop at PRE and one windowed restore loop at the end steps.
-    assert code.count(bytes.fromhex("0f b6 14 31")) == 2
-    assert bytes.fromhex("6bc011") in code  # imul eax, eax, STOCK_WINDOW
-    assert bytes.fromhex("8d7001") in code  # lea esi, [rax+1]
-
-
-def test_step_hook_uses_dynamic_item_max_and_finish_sweep():
-    code = stockpile._step_code(
-        0x140100000,
-        None,
-        0x140300000,
-        0x140400000,
-        0x140500000,
-        81,
-        0x140600000,
-        0x140700000,
-        0x140800000,
-    )
+    assert 0x140600000 not in calls  # ItemGet is no longer called
+    assert 0x140800000 not in calls  # ItemErase is no longer called
     assert bytes.fromhex("81fe51000000") in code  # cmp esi, 81
-    assert bytes.fromhex("bf52000000") in code  # mov edi, 82
-    assert bytes.fromhex("81fe89000000") in code  # FINISH_WAIT sweep
+    assert bytes.fromhex("0fb63c30") in code  # movzx edi, [rax+rsi]
+    assert bytes.fromhex("83f818") in code  # cmp eax, END_EVENT
+
+
+def test_getnum_hook_subtracts_excess():
+    base = 0x140100000
+    code = stockpile._getnum_hook(
+        base,
+        0x140500000,  # active flag
+        0x140300000,  # limits table
+        0x140400000,  # excess table
+        81,
+        0x140700000,  # original ItemGetNum
+    )
+    assert 0x140700000 in _call_targets(code, base)
+    assert bytes.fromhex("81fb51000000") in code  # cmp ebx, 81
+    assert bytes.fromhex("0fb60c1a") in code  # movzx ecx, [rdx+rbx]
+    assert bytes.fromhex("29c8") in code  # sub eax, ecx
+
+
+def test_isgotten_hook_uses_visible_count():
+    base = 0x140100000
+    code = stockpile._isgotten_hook(
+        base,
+        0x140500000,  # active flag
+        0x140300000,  # limits table
+        0x140400000,  # excess table
+        81,
+        0x140700000,  # original ItemGetNum
+        0x140900000,  # original ItemIsGotten
+    )
+    calls = _call_targets(code, base)
+    assert 0x140700000 in calls
+    assert 0x140900000 in calls
+    assert bytes.fromhex("b001") in code  # mov al, 1
+    assert bytes.fromhex("31c0") in code  # xor eax, eax
 
 
 def test_cave_va_for_two_element_entry():
