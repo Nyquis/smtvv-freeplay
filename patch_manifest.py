@@ -104,7 +104,6 @@ def _stockpile_sites(data) -> list[tuple[int, int]]:
     return (
         _nextstep_sites()
         + _resolved_va(data, gp.ITEM_GET_MAX, gp.ITEM_GET_MAX_ORIG)
-        + _resolved_va(data, gp.ITEM_GET_NUM, gp.ITEM_GET_NUM_ORIG)
         + [
             (code_caves.off(thunk), len(stockpile.MAX_THUNK_ORIG))
             for thunk in stockpile.MAX_THUNKS
@@ -225,7 +224,7 @@ FEATURES = (
         _stockpile_sites,
         _stockpile_dynamic,
         stockpile.STOCK_PAK,
-        safety=("ITEM_MENU_ROWS", "MAX_SLOTS", "ITEM_GET_NUM"),
+        safety=("ITEM_MENU_ROWS", "MAX_SLOTS"),
     ),
     Feature(
         "jump",

@@ -244,7 +244,7 @@ def test_verification_groups_match_the_sites_each_feature_patches():
     }
     stockpile_offsets = {offset for offset, _len, _orig in sites["stockpile"]}
     assert gp.off(gp.ITEM_GET_MAX) in stockpile_offsets
-    assert gp.off(gp.ITEM_GET_NUM) in stockpile_offsets
+    assert gp.off(gp.ITEM_GET_NUM) not in stockpile_offsets
     assert gp.off(gp.ITEM_GET) not in stockpile_offsets
 
 
