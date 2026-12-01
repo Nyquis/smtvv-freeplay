@@ -108,7 +108,7 @@ from patch_manifest import LEGACY_MAP_PAK, LEGACY_MIRACLE_PAK, MIRACLE_PAK
 # Constants
 # ---------------------------------------------------------------------------
 
-MOD_VERSION = "5.33.0"
+MOD_VERSION = "5.34.0"
 FEATURES_FILE = "Freeplay.features"  # installed features, kept next to the executable
 
 EXE_NAME = "SMT5V-Win64-Shipping.exe"
