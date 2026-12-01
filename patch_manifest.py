@@ -105,7 +105,6 @@ def _stockpile_sites(data) -> list[tuple[int, int]]:
         _nextstep_sites()
         + _resolved_va(data, gp.ITEM_GET_MAX, gp.ITEM_GET_MAX_ORIG)
         + _resolved_va(data, gp.ITEM_GET_NUM, gp.ITEM_GET_NUM_ORIG)
-        + _resolved_va(data, gp.ITEM_IS_GOTTEN, gp.ITEM_IS_GOTTEN_ORIG)
         + [
             (code_caves.off(thunk), len(stockpile.MAX_THUNK_ORIG))
             for thunk in stockpile.MAX_THUNKS
@@ -226,7 +225,7 @@ FEATURES = (
         _stockpile_sites,
         _stockpile_dynamic,
         stockpile.STOCK_PAK,
-        safety=("ITEM_MENU_ROWS", "MAX_SLOTS", "ITEM_GET_NUM", "ITEM_IS_GOTTEN"),
+        safety=("ITEM_MENU_ROWS", "MAX_SLOTS", "ITEM_GET_NUM"),
     ),
     Feature(
         "jump",
@@ -518,7 +517,6 @@ def relocate(data: bytes | bytearray) -> list[str]:
     # stockpile imports the item helpers by name; keep its aliases in sync.
     stockpile.ITEM_GET_MAX = gp.ITEM_GET_MAX
     stockpile.ITEM_GET_NUM = gp.ITEM_GET_NUM
-    stockpile.ITEM_IS_GOTTEN = gp.ITEM_IS_GOTTEN
     _relocate_va_list(
         data,
         stockpile,
