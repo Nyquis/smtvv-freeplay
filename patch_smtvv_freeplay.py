@@ -346,6 +346,7 @@ def _scratch_regions() -> list[tuple[str, int, int]]:
         ("AUTOSAVE_LOCATION", autosave.AUTOSAVE_LOCATION, 4),
         ("AUTOSAVE_LOCATION_VALID", autosave.AUTOSAVE_LOCATION_VALID, 1),
         ("AUTOSAVE_RETRY", autosave.AUTOSAVE_RETRY, 1),
+        ("REFRESH_PENDING", gameplay_patches.REFRESH_PENDING, 1),
         ("MAGATSUHI_ACTOR", gameplay_patches.MAGATSUHI_ACTOR, 8),
         ("MAGATSUHI_ARRAY", gameplay_patches.MAGATSUHI_ARRAY, 8),
         ("REFOCUS_DONE", gameplay_patches.REFOCUS_DONE, 1),
@@ -1413,26 +1414,6 @@ def main() -> None:
     gameplay_patches.DEFER_SETNEXTSTEP = True
     gameplay_patches.DEFERRED_STEPS.clear()
 
-    if do_refresh:
-        cure_va = _heal_cure_target(data)
-        if cure_va is None:
-            print("\n  WARNING: PartyAllCure AOB mismatch - skipping Party Refresh")
-            fail("refresh")
-        else:
-            try:
-                step_va = gameplay_patches.patch_party_refresh(
-                    data, slack, cure_va
-                )
-            except RuntimeError as exc:
-                print(f"\n  WARNING: Party Refresh skipped - {exc}")
-                fail("refresh")
-            else:
-                gameplay_patches.DEFERRED_STEPS["refresh"] = step_va
-                patch_num += 1
-                print(f"\n  [{patch_num}/{total}] Post-Battle Refresh")
-                print("    HP/MP         : restored after each battle")
-                ok("refresh")
-
     # ==================================================================
     # PATCH: Stockpile / Battle Refill (both use the ItemTable carry limits)
     # ==================================================================
@@ -1469,7 +1450,12 @@ def main() -> None:
                 raise RuntimeError("no second code cave")
             trial = bytearray(data)  # applied only if the whole patch fits
             result = stockpile.patch_stockpile(
-                trial, next_cave_off, cave_end, limits, side
+                trial,
+                next_cave_off,
+                cave_end,
+                limits,
+                side,
+                gameplay_patches.REFRESH_PENDING if do_refresh else 0,
             )
             if result is None:
                 raise RuntimeError("AOB mismatch")
@@ -1577,6 +1563,31 @@ def main() -> None:
         except RuntimeError as exc:
             print(f"\n  WARNING: Autosave skipped - {exc}")
             fail("autosave")
+
+    if do_refresh:
+        cure_va = _heal_cure_target(data)
+        if cure_va is None:
+            print("\n  WARNING: PartyAllCure AOB mismatch - skipping Party Refresh")
+            fail("refresh")
+        else:
+            main_side = [next_cave_off, cave_end, RDATA_VA - RDATA_RAW]
+            caves = list(slack or []) + [main_side]
+            try:
+                step_va = None
+                if not stockpile_ok:
+                    step_va = gameplay_patches.patch_party_refresh(data, caves)
+                gameplay_patches.patch_refresh_field_tick(data, caves, cure_va)
+            except RuntimeError as exc:
+                print(f"\n  WARNING: Party Refresh skipped - {exc}")
+                fail("refresh")
+            else:
+                if step_va is not None:
+                    gameplay_patches.DEFERRED_STEPS["refresh"] = step_va
+                next_cave_off = main_side[0]
+                patch_num += 1
+                print(f"\n  [{patch_num}/{total}] Post-Battle Refresh")
+                print("    HP/MP         : restored on the first field tick")
+                ok("refresh")
 
     if gameplay_patches.DEFERRED_STEPS:
         main_cave = [

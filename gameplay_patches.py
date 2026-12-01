@@ -306,24 +306,52 @@ def patch_magatsuhi(
 
 
 # ---------------------------------------------------------------------------
-# Party Refresh: restore the party's HP/MP on every battle step
+# Party Refresh: restore the party's HP/MP after each battle
 # ---------------------------------------------------------------------------
-def patch_party_refresh(
-    data: bytearray, caves: list[list[int]], party_cure_va: int
-) -> int:
-    """Build and place the post-battle refresh body; return its entry VA."""
+REFRESH_PENDING = 0x1549A9A1E  # set at FINISH_WAIT, consumed on the field
+
+
+def patch_party_refresh(data: bytearray, caves: list[list[int]]) -> int:
+    """Place the battle-end hook that arms the field-tick refresh."""
 
     def build(a):
-        a.raw("53 48 83 EC 20 48 89 CB")  # push rbx; sub rsp,20h; mov rbx,rcx
-        a.raw("0F B6 83" + struct.pack("<I", BTL_NEXTSTEP_OFF).hex())
-        a.raw("83 F8 %02x" % BTL_STEP_FINISH_WAIT)
-        a.jne("done")
-        a.call(party_cure_va)
+        a.raw("0F B6 81" + struct.pack("<I", BTL_NEXTSTEP_OFF).hex())
+        a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
+        a.j8("75", "done")
+        a.raw("B0 01")._rel("88 05", REFRESH_PENDING)  # mov [pending], 1
         a.label("done")
-        a.raw("48 83 C4 20 5B C3")
+        a.raw("C3")
         return a
 
     return put_code(data, caves, build)
+
+
+def patch_refresh_field_tick(
+    data: bytearray, caves: list[list[int]], party_cure_va: int
+) -> int:
+    """Chain the first-field-tick PartyAllCure onto the movement tick."""
+    import autosave
+
+    site = autosave.FIELD_TICK_SITE
+    o = off(site)
+    if data[o] != 0xE8:
+        raise RuntimeError("field tick site is not a call")
+    prev = site + 5 + struct.unpack_from("<i", data, o + 1)[0]
+
+    def build(a):
+        a.raw("50")  # push rax (also aligns the stack)
+        a.call(prev)
+        a._rel("8A 05", REFRESH_PENDING)  # mov al, [pending]
+        a.raw("84 C0").je("done")
+        a.raw("B0 00")._rel("88 05", REFRESH_PENDING)  # mov [pending], 0
+        a.call(party_cure_va)
+        a.label("done")
+        a.raw("58 C3")  # pop rax; ret
+        return a
+
+    dest = put_code(data, caves, build)
+    _jmp_site(data, site, dest, 5, opcode=0xE8)
+    return dest
 
 
 # ---------------------------------------------------------------------------

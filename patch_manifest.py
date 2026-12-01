@@ -130,7 +130,7 @@ def _magatsuhi_sites(data) -> list[tuple[int, int]]:
 
 
 def _refresh_sites(data) -> list[tuple[int, int]]:
-    return _nextstep_sites()
+    return _nextstep_sites() + [(code_caves.off(autosave.FIELD_TICK_SITE), 5)]
 
 
 def _intro_sites(data) -> list[tuple[int, int]]:
@@ -247,7 +247,7 @@ FEATURES = (
         ("--refresh",),
         "gameplay_patches.patch_party_refresh",
         _refresh_sites,
-        safety=("PartyAllCure signature",),
+        safety=("PartyAllCure signature", "FIELD_TICK_SITE"),
     ),
     Feature(
         "shop",

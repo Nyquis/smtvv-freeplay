@@ -35,6 +35,7 @@ from code_caves import Asm, _jmp_site, _place, off, va
 from gameplay_patches import (
     BTL_NEXTSTEP_OFF,
     BTL_STEP_END_EVENT,
+    BTL_STEP_FINISH_WAIT,
     BTL_STEP_PRE,
     ITEM_GET_MAX,
     ITEM_GET_MAX_ORIG,
@@ -168,6 +169,7 @@ def _step_code(
     item_get_num: int,
     item_erase: int,
     restore_hidden: int,
+    refresh_pending: int = 0,
 ) -> bytes:
     """SetNextStep hook: set the excess aside at PRE, bulk-restore it at end."""
     a = Asm(base_va)
@@ -209,6 +211,11 @@ def _step_code(
     a.label("end")
     a.raw(f"83 F8 {BTL_STEP_END_EVENT:02x}")
     a._rel("0F 82", "done")
+    if refresh_pending:
+        a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
+        a.jne("no_refresh")
+        a.raw("B0 01")._rel("88 05", refresh_pending)
+        a.label("no_refresh")
     a.call(restore_hidden)
     a.raw("31 C0")._rel("88 05", active_va)
 
@@ -217,11 +224,14 @@ def _step_code(
     return a.build()
 
 def patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
-                     orig: dict[int, int], side: list[list[int]]) -> int | None:
+                     orig: dict[int, int], side: list[list[int]],
+                     refresh_pending: int = 0) -> int | None:
     """Transactional wrapper: a failed trial must not consume side-cave space."""
     original = [c[0] for c in side]
     try:
-        result = _patch_stockpile(data, cave_off, cave_end, orig, side)
+        result = _patch_stockpile(
+            data, cave_off, cave_end, orig, side, refresh_pending
+        )
     except BaseException:
         for c, start in zip(side, original):
             c[0] = start
@@ -233,7 +243,8 @@ def patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
 
 
 def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
-                     orig: dict[int, int], side: list[list[int]]) -> int | None:
+                     orig: dict[int, int], side: list[list[int]],
+                     refresh_pending: int = 0) -> int | None:
     """Main code goes in the shared cave; the ItemGetMaxNum hooks go in the
     smaller caves listed in side ([start, end] or [start, end, va - file],
     used up in place)."""
@@ -313,6 +324,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                 num_orig,
                 erase_va,
                 restore_va,
+                refresh_pending,
             ),
         )
         gameplay_patches.DEFERRED_STEPS["stockpile"] = dest
@@ -334,6 +346,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                     num_orig,
                     erase_va,
                     restore_va,
+                    refresh_pending,
                 ),
             )
             _jmp_site(data, t, dest, 5)

@@ -99,6 +99,47 @@ def test_refill_guard_refuses_unknown_layout():
     assert gp.patch_refill(data, 0, 0) is None
 
 
+def test_party_refresh_arms_the_pending_flag(monkeypatch):
+    monkeypatch.setattr(gp, "REFRESH_PENDING", 0x90)
+    data = bytearray(b"\xcc" * 0x100)
+    gp.set_cave_references([])
+    try:
+        gp.patch_party_refresh(data, [[0, 0x100, 0]])
+    finally:
+        gp.set_cave_references([])
+    assert bytes.fromhex("b001") in data[:64]  # mov al, 1
+    assert bytes.fromhex("83f81f") in data[:64]  # cmp eax, FINISH_WAIT
+
+
+def test_refresh_field_tick_chains_the_original_and_calls_cure(monkeypatch):
+    import autosave
+
+    monkeypatch.setattr(gp, "REFRESH_PENDING", 0x90)
+    import code_caves
+
+    data = bytearray(b"\xcc" * 0x100)
+    data[0x20] = 0xE8
+    struct.pack_into("<i", data, 0x21, 0x30 - (0x20 + 5))  # prev = 0x30
+    monkeypatch.setattr(gp, "off", lambda value: value)
+    monkeypatch.setattr(code_caves, "off", lambda value: value)
+    monkeypatch.setattr(autosave, "FIELD_TICK_SITE", 0x20)
+    gp.set_cave_references([])
+    try:
+        dest = gp.patch_refresh_field_tick(data, [[0x40, 0x100, 0]], 0x80)
+    finally:
+        gp.set_cave_references([])
+    assert data[0x20] == 0xE8
+    assert 0x20 + 5 + struct.unpack_from("<i", data, 0x21)[0] == dest
+    code = bytes(data[0x40 : dest + 64])
+    targets = {
+        0x40 + i + 5 + struct.unpack_from("<i", code, i + 1)[0]
+        for i in range(len(code) - 4)
+        if code[i] == 0xE8
+    }
+    assert 0x30 in targets
+    assert 0x80 in targets
+
+
 def test_refill_precomputed_ids_skip_the_usebattle_scan():
     base = 0x140002000
     code = gp._refill_step(None, False, 0x140001000)(gp.Asm(base)).build()

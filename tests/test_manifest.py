@@ -270,6 +270,7 @@ def test_registry_declares_known_safety_requirements():
     safety = {feature.key: feature.safety for feature in patch_manifest.FEATURES}
     assert "PartyAllCure signature" in safety["heal"]
     assert "PartyAllCure signature" in safety["refresh"]
+    assert "FIELD_TICK_SITE" in safety["refresh"]
     assert "IAT imports" in safety["jump"]
     assert "IAT imports" in safety["intro"]
     assert "GAME_INSTANCE" in safety["autosave"]

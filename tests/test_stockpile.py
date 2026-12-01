@@ -45,10 +45,27 @@ def test_step_hook_sets_aside_and_bulk_restores():
     assert bytes.fromhex("83f818") in code  # cmp eax, END_EVENT
 
 
+def test_step_hook_arms_refresh_at_finish_wait():
+    code = stockpile._step_code(
+        0x140100000,
+        0x140200000,
+        0x140300000,
+        0x140400000,
+        0x140500000,
+        81,
+        0x140700000,
+        0x140800000,
+        0x140900000,
+        refresh_pending=0x140101000,
+    )
+    assert bytes.fromhex("83f81f") in code  # cmp eax, FINISH_WAIT
+    assert bytes.fromhex("b001") in code  # mov al, 1
+
+
 def test_bulk_restore_writes_counts_and_flags():
     base = 0x140100000
-    code = stockpile._bulk_restore(base, 0x140400000, 81, 0x140a00000)
-    assert 0x140a00000 in _call_targets(code, base)
+    code = stockpile._bulk_restore(base, 0x140400000, 81, 0x140A00000)
+    assert 0x140A00000 in _call_targets(code, base)
     assert bytes.fromhex("4c8b8088010000") in code  # mov r8, [rax+0x188]
     assert bytes.fromhex("488b9098010000") in code  # mov rdx, [rax+0x198]
     assert bytes.fromhex("41880430") in code  # mov byte [r8+rsi], al
@@ -68,7 +85,7 @@ def test_cave_va_for_slack_entry():
 def test_failed_trial_restores_side_offsets(monkeypatch):
     side = [[0x100, 0x200], [0x300, 0x400, 0x140000000]]
 
-    def fail(data, cave_off, cave_end, orig, side):
+    def fail(data, cave_off, cave_end, orig, side, *_args):
         side[0][0] += 16
         side[1][0] += 16
         raise RuntimeError("boom")
@@ -83,7 +100,7 @@ def test_failed_trial_restores_side_offsets(monkeypatch):
 def test_none_trial_restores_side_offsets(monkeypatch):
     side = [[0x100, 0x200]]
 
-    def none(data, cave_off, cave_end, orig, side):
+    def none(data, cave_off, cave_end, orig, side, *_args):
         side[0][0] += 16
 
     monkeypatch.setattr(stockpile, "_patch_stockpile", none)
@@ -94,7 +111,7 @@ def test_none_trial_restores_side_offsets(monkeypatch):
 def test_successful_trial_keeps_advanced_offsets(monkeypatch):
     side = [[0x100, 0x200]]
 
-    def ok(data, cave_off, cave_end, orig, side):
+    def ok(data, cave_off, cave_end, orig, side, *_args):
         side[0][0] += 16
         return 16
 
