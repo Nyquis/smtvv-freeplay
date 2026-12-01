@@ -118,7 +118,7 @@ fit.
 
 ## Post-Battle Refresh
 
-`PartyAllCure` at `0x1409D6E40` (`PARTY_ALL_CURE_VA`, guarded by
+`PartyAllCure` at `0x140AB94B0` (`PARTY_ALL_CURE_VA`, guarded by
 `PARTY_ALL_CURE_ORIG`) walks the party manager, touches party/BST/skill-source
 state and resets additional party fields. It is a field routine, not a small
 HP/MP setter.
