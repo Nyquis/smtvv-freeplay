@@ -338,7 +338,7 @@ def _scratch_regions() -> list[tuple[str, int, int]]:
     return [
         ("STOCK_ACTIVE", stockpile.STOCK_ACTIVE, 1),
         ("STOCK_LAST_ID", stockpile.STOCK_LAST_ID, 4),
-        ("STOCK_HIDDEN", stockpile.STOCK_HIDDEN, stockpile.ID_MAX + 1),
+        ("STOCK_HIDDEN", stockpile.STOCK_HIDDEN, stockpile.ID_MAX + 2),
         ("AUTOSAVE_PENDING", autosave.AUTOSAVE_PENDING, 4),
         ("AUTOSAVE_COUNT", autosave.AUTOSAVE_COUNT, 4),
         ("AUTOSAVE_RESULT", autosave.AUTOSAVE_RESULT, 1),
@@ -1434,10 +1434,11 @@ def main() -> None:
                 ok("refresh")
 
     # ==================================================================
-    # PATCH: Stockpile (exe + item list pak; reads the ItemTable carry limits)
+    # PATCH: Stockpile / Battle Refill (both use the ItemTable carry limits)
     # ==================================================================
-    stockpile_ok = False
-    if do_stockpile:
+    item_limits = None
+    item_error = None
+    if do_stockpile or do_refill:
         repak = find_repak()
         try:
             if repak is None:
@@ -1445,7 +1446,16 @@ def main() -> None:
             _item_asset, item_exp = stockpile.read_item_table(
                 game_dir, PAKS_SUBPATH, SOURCE_PAK, repak, run_repak
             )
-            limits = stockpile.battle_item_limits(item_exp)
+            item_limits = stockpile.battle_item_limits(item_exp)
+        except RuntimeError as exc:
+            item_error = str(exc)
+
+    stockpile_ok = False
+    if do_stockpile:
+        try:
+            if item_limits is None:
+                raise RuntimeError(item_error or "ItemTable unavailable")
+            limits = item_limits
             start = next_cave_off
             side = [
                 [o, o + n]
@@ -1498,7 +1508,15 @@ def main() -> None:
         if not on:
             continue
         start = next_cave_off
-        result = builder(data, next_cave_off, cave_end)
+        if label == "Battle Refill":
+            result = builder(
+                data,
+                next_cave_off,
+                cave_end,
+                sorted(item_limits) if item_limits else None,
+            )
+        else:
+            result = builder(data, next_cave_off, cave_end)
         key = "refill" if label == "Battle Refill" else "jump"
         if result is None:
             print(f"\n  WARNING: {label} AOB mismatch - skipping")
@@ -1508,6 +1526,11 @@ def main() -> None:
         patch_num += 1
         print(f"\n  [{patch_num}/{total}] {label}")
         print(f"    Code cave     : 0x{start:08X}  ({next_cave_off - start} bytes)")
+        if key == "refill":
+            if item_limits:
+                print(f"    Battle items  : {len(item_limits)} from ItemTable")
+            else:
+                print("    Battle items  : full 1-135 scan (ItemTable unavailable)")
         ok(key)
 
     # ==================================================================

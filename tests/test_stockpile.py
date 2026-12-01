@@ -29,6 +29,7 @@ def test_step_hook_sets_aside_and_restores():
         0x140300000,  # limits table
         0x140400000,  # hidden table
         0x140500000,  # active flag
+        135,  # last item ID
         0x140600000,  # ItemGet
         0x140700000,  # ItemGetNum
         0x140800000,  # ItemErase
@@ -38,8 +39,27 @@ def test_step_hook_sets_aside_and_restores():
     assert 0x140600000 in calls
     assert 0x140700000 in calls
     assert 0x140800000 in calls
-    # One restore loop at PRE and one at the end steps.
+    # One restore loop at PRE and one windowed restore loop at the end steps.
     assert code.count(bytes.fromhex("0f b6 14 31")) == 2
+    assert bytes.fromhex("6bc011") in code  # imul eax, eax, STOCK_WINDOW
+    assert bytes.fromhex("8d7001") in code  # lea esi, [rax+1]
+
+
+def test_step_hook_uses_dynamic_item_max_and_finish_sweep():
+    code = stockpile._step_code(
+        0x140100000,
+        None,
+        0x140300000,
+        0x140400000,
+        0x140500000,
+        81,
+        0x140600000,
+        0x140700000,
+        0x140800000,
+    )
+    assert bytes.fromhex("81fe51000000") in code  # cmp esi, 81
+    assert bytes.fromhex("bf52000000") in code  # mov edi, 82
+    assert bytes.fromhex("81fe89000000") in code  # FINISH_WAIT sweep
 
 
 def test_cave_va_for_two_element_entry():

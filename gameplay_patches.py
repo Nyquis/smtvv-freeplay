@@ -111,7 +111,7 @@ def patch_setnextstep(data: bytearray, caves: list[list[int]]) -> bool:
     return True
 
 
-def _refill_step(orig: int | None, call_orig: bool):
+def _refill_step(orig: int | None, call_orig: bool, ids_va: int | None = None):
     def build(a):
         a.raw("53 56 57")  # push rbx/rsi/rdi
         a.raw("48 83 EC 20")  # sub rsp, 20h
@@ -122,18 +122,33 @@ def _refill_step(orig: int | None, call_orig: bool):
             f"{BTL_STEP_PRE:02x}"
         )
         a.jne("done")
-        a.raw("BE 01 00 00 00")  # mov esi, 1
-        a.label("loop")
-        a.raw("89 F1").call(ITEM_IS_USEBATTLE).raw("84 C0").je("next")
-        a.raw("89 F1").call(ITEM_IS_GOTTEN).raw("84 C0").je("next")
-        a.raw("89 F1").call(ITEM_GET_MAX).raw("89 C7")  # edi = max
-        a.raw("89 F1").call(ITEM_GET_NUM).raw("29 C7")  # edi -= num
-        a.jle("next")
-        a.raw("89 F1 89 FA").call(ITEM_GET)  # ItemGet(id, edi)
-        a.label("next")
-        a.raw("FF C6")  # inc esi
-        a.raw("81 FE").raw(struct.pack("<I", REFILL_ID_MAX).hex())
-        a.jle("loop")
+        if ids_va is None:
+            a.raw("BE 01 00 00 00")  # mov esi, 1
+            a.label("loop")
+            a.raw("89 F1").call(ITEM_IS_USEBATTLE).raw("84 C0").je("next")
+            a.raw("89 F1").call(ITEM_IS_GOTTEN).raw("84 C0").je("next")
+            a.raw("89 F1").call(ITEM_GET_MAX).raw("89 C7")  # edi = max
+            a.raw("89 F1").call(ITEM_GET_NUM).raw("29 C7")  # edi -= num
+            a.jle("next")
+            a.raw("89 F1 89 FA").call(ITEM_GET)  # ItemGet(id, edi)
+            a.label("next")
+            a.raw("FF C6")  # inc esi
+            a.raw("81 FE").raw(struct.pack("<I", REFILL_ID_MAX).hex())
+            a.jle("loop")
+        else:
+            # The patcher embeds the battle-item IDs it read from ItemTable,
+            # so the PRE hook no longer probes all 135 IDs with ItemIsUseBattle.
+            a._rel("48 8D 1D", ids_va)  # lea rbx, [ids]
+            a.label("loop")
+            a.raw("0F B6 33")  # movzx esi, byte [rbx]
+            a.raw("85 F6").je("done")  # 0 terminator
+            a.raw("48 FF C3")  # inc rbx
+            a.raw("89 F1").call(ITEM_IS_GOTTEN).raw("84 C0").je("loop")
+            a.raw("89 F1").call(ITEM_GET_MAX).raw("89 C7")  # edi = max
+            a.raw("89 F1").call(ITEM_GET_NUM).raw("29 C7")  # edi -= num
+            a.raw("85 FF").jle("loop")
+            a.raw("89 F1 89 FA").call(ITEM_GET)  # ItemGet(id, edi)
+            a.jmp("loop")
         a.label("done")
         a.raw("48 83 C4 20 5F 5E 5B C3")
         return a
@@ -141,7 +156,12 @@ def _refill_step(orig: int | None, call_orig: bool):
     return build
 
 
-def patch_refill(data: bytearray, cave_off: int, cave_end: int) -> int | None:
+def patch_refill(
+    data: bytearray,
+    cave_off: int,
+    cave_end: int,
+    refill_ids: set[int] | list[int] | None = None,
+) -> int | None:
     for t in SETNEXTSTEP_THUNKS:
         if data[off(t) : off(t) + 5] != SETNEXTSTEP_ORIG:
             return None
@@ -158,10 +178,26 @@ def patch_refill(data: bytearray, cave_off: int, cave_end: int) -> int | None:
         if data[off(fn) : off(fn) + 5] != expected:
             return None
 
+    ids_va = None
+    if refill_ids is not None:
+        if not refill_ids:
+            return None
+        ids = bytes(sorted(refill_ids)) + b"\0"
+        ids_size = (len(ids) + 15) & ~15
+        if cave_off + ids_size > cave_end:
+            return None
+        ids_va = va(cave_off)
+        cave_off = _place(
+            data, cave_off, cave_end, ids, base_va=ids_va, check_refs=True
+        )
+
     if DEFER_SETNEXTSTEP:
         dest = va(cave_off)
         cave_off = _place(
-            data, cave_off, cave_end, _refill_step(None, False)(Asm(dest)).build()
+            data,
+            cave_off,
+            cave_end,
+            _refill_step(None, False, ids_va)(Asm(dest)).build(),
         )
         DEFERRED_STEPS["refill"] = dest
         return cave_off
@@ -170,7 +206,10 @@ def patch_refill(data: bytearray, cave_off: int, cave_end: int) -> int | None:
         orig = t + 5 + struct.unpack_from("<i", data, off(t) + 1)[0]
         dest = va(cave_off)
         cave_off = _place(
-            data, cave_off, cave_end, _refill_step(orig, True)(Asm(dest)).build()
+            data,
+            cave_off,
+            cave_end,
+            _refill_step(orig, True, ids_va)(Asm(dest)).build(),
         )
         _jmp_site(data, t, dest, 5)
     return cave_off

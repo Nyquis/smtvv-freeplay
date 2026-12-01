@@ -20,10 +20,11 @@ When a battle enters E_BTL_STEP_PRE, the stock above each item's normal limit
 is taken out of the real inventory with ItemErase and recorded; until the
 battle reaches E_BTL_STEP_END_EVENT, ItemGetMaxNum reports the normal limit to
 the battle menus. At the end steps the set-aside stock is added back with
-ItemGet. Because the real inventory is capped for the whole battle, every
-consume check sees the per-battle allowance instead of only the UI counter.
-Leftovers from a battle that ended without its end step are restored at the
-next PRE, so they cannot be lost.
+ItemGet in small windows, so one window cannot stall the victory transition.
+Because the real inventory is capped for the whole battle, every consume check
+sees the per-battle allowance instead of only the UI counter. Leftovers from a
+battle that ended without its end step are restored at the next PRE, so they
+cannot be lost.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ from code_caves import Asm, _jmp_site, _place, off, va
 from gameplay_patches import (
     BTL_NEXTSTEP_OFF,
     BTL_STEP_END_EVENT,
+    BTL_STEP_FINISH_WAIT,
     BTL_STEP_PRE,
     ITEM_GET,
     ITEM_GET_MAX,
@@ -63,7 +65,10 @@ ITEM_ERASE = 0x140ACE740
 
 STOCK_ACTIVE = 0x1549A9900   # spare zeroed bytes in a writable section page
 STOCK_LAST_ID = 0x1549A9908  # item ID of the latest ItemGetMaxNum call
-STOCK_HIDDEN = 0x1549A9910   # u8 per item ID, 0..ID_MAX
+STOCK_HIDDEN = 0x1549A9910   # u8 per item ID, 0..ID_MAX, one zero pad byte
+STOCK_WINDOW = 17            # item IDs restored per end step
+STOCK_WINDOWS = BTL_STEP_FINISH_WAIT - BTL_STEP_END_EVENT + 1
+STOCK_LAST_END = 1 + STOCK_WINDOWS * STOCK_WINDOW
 # Item menu code that fills each list row from ItemGetMaxNum / ItemGetNum
 # (unpacked at run time, so only its address range is used).
 ITEM_MENU_ROWS = (0x147A95A40, 0x147A95C00)
@@ -131,11 +136,12 @@ def _step_code(
     limits_va: int,
     hidden_va: int,
     active_va: int,
+    id_max: int,
     item_get: int,
     item_get_num: int,
     item_erase: int,
 ) -> bytes:
-    """SetNextStep hook: set the excess aside at PRE, restore it at the end."""
+    """SetNextStep hook: set the excess aside at PRE, restore it in windows."""
     a = Asm(base_va)
     a.raw("53 56 57 48 83 EC 20 48 89 CB")  # push rbx/rsi/rdi; sub rsp,20h
     if prev is not None:
@@ -147,7 +153,7 @@ def _step_code(
     a.raw("31 F6")  # xor esi, esi
     a.label("restore")
     a.raw("FF C6")  # inc esi
-    a.raw("81 FE" + u32(ID_MAX))
+    a.raw("81 FE" + u32(id_max))
     a.ja("snapshot")
     a._rel("48 8D 0D", hidden_va)  # lea rcx, [hidden]
     a.raw("0F B6 14 31")  # movzx edx, byte [rcx+rsi]
@@ -162,7 +168,7 @@ def _step_code(
     a.raw("31 F6")  # xor esi, esi
     a.label("snap")
     a.raw("FF C6")  # inc esi
-    a.raw("81 FE" + u32(ID_MAX))
+    a.raw("81 FE" + u32(id_max))
     a.ja("active")
     a._rel("48 8D 05", limits_va)  # lea rax, [limits]
     a.raw("0F B6 3C 30")  # movzx edi, byte [rax+rsi]
@@ -184,24 +190,41 @@ def _step_code(
     a.raw("B0 01")._rel("88 05", active_va)
     a.jmp("done")
 
-    # End steps: add the set-aside stock back.
+    # End steps: restore one ID window per step. Spreading the ItemGet calls
+    # over END_EVENT..FINISH_WAIT avoids one large hitch during the victory
+    # transition; a skipped window falls back to the next PRE restore.
     a.label("end")
     a.raw(f"83 F8 {BTL_STEP_END_EVENT:02x}")
     a._rel("0F 82", "done")
-    a.raw("31 F6")  # xor esi, esi
+    a.raw(f"83 F8 {BTL_STEP_FINISH_WAIT:02x}")
+    a._rel("0F 87", "done")  # past the last battle step
+    a.raw(f"83 E8 {BTL_STEP_END_EVENT:02x}")  # sub eax, END_EVENT
+    a.raw("6B C0 " + f"{STOCK_WINDOW:02x}")  # imul eax, eax, window
+    a.raw("8D 70 01")  # lea esi, [rax+1]
+    a.raw("8D 7E " + f"{STOCK_WINDOW:02x}")  # lea edi, [rsi+window]
     a.label("restore_end")
-    a.raw("FF C6")  # inc esi
-    a.raw("81 FE" + u32(ID_MAX))
-    a.ja("cleared")
+    a.raw("39 FE")  # cmp esi, edi
+    a._rel("0F 83", "cleared")
     a._rel("48 8D 0D", hidden_va)
-    a.raw("0F B6 14 31")
-    a.raw("85 D2").je("restore_end")
+    a.raw("0F B6 14 31")  # movzx edx, byte [hidden+rsi]
+    a.raw("85 D2").je("restore_next")
     a.raw("89 F1").call(item_get)
     a._rel("48 8D 0D", hidden_va)
-    a.raw("C6 04 31 00")
+    a.raw("C6 04 31 00")  # clear hidden entry
+    a.label("restore_next")
+    a.raw("FF C6")  # inc esi
     a.jmp("restore_end")
     a.label("cleared")
-    a.raw("31 C0")._rel("88 05", active_va)
+    # At FINISH_WAIT the last window ends at STOCK_LAST_END. Re-run the same
+    # loop from ID 1 once to catch any window that was skipped; the second
+    # pass ends at id_max+1 and falls through to clearing the active flag.
+    a.raw("81 FE" + u32(STOCK_LAST_END))
+    a.j8("75", "clear_active")
+    a.raw("6A 01 5E")  # push 1; pop rsi
+    a.raw("BF" + u32(id_max + 1))  # mov edi, id_max+1
+    a.j8("EB", "restore_end")
+    a.label("clear_active")
+    a.raw("31 C0")._rel("88 05", active_va)  # mov byte [active], al
 
     a.label("done")
     a.raw("48 83 C4 20 5F 5E 5B C3")
@@ -247,7 +270,12 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
     for slot, thunk in MAX_SLOTS:
         if struct.unpack_from("<Q", data, _file_off(data, slot))[0] != thunk:
             return None
-    limits = bytes(orig.get(i, 0) for i in range(ID_MAX + 1))
+    if not orig:
+        return None
+    id_max = max(orig)
+    if id_max <= 0:
+        return None
+    limits = bytes(orig.get(i, 0) for i in range(id_max + 1))
 
     # Reserve the limits table before the hooks so both the battle and menu
     # hooks can read it. It is read-only data in the code cave.
@@ -274,6 +302,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                 limits_va,
                 STOCK_HIDDEN,
                 STOCK_ACTIVE,
+                id_max,
                 ITEM_GET,
                 ITEM_GET_NUM,
                 erase_va,
@@ -294,6 +323,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
                     limits_va,
                     STOCK_HIDDEN,
                     STOCK_ACTIVE,
+                    id_max,
                     ITEM_GET,
                     ITEM_GET_NUM,
                     erase_va,
@@ -323,7 +353,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
         a._rel("0F 82", max_orig)                 # jb: tail-call the original
         a.raw("53 48 83 EC 20 89 CB")             # push rbx; sub rsp,20h; mov ebx,ecx
         a.call(max_orig)
-        a.raw("81 FB" + u32(ID_MAX)).ja("keep")
+        a.raw("81 FB" + u32(id_max)).ja("keep")
         a._rel("48 8D 15", limits_va)
         a.raw("80 3C 1A 00").je("keep")           # cmp byte [rdx+rbx], 0
         a.raw("B8" + u32(STOCK_MAX))
@@ -343,7 +373,7 @@ def _patch_stockpile(data: bytearray, cave_off: int, cave_end: int,
             a.call(prev)
             a._rel("8A 0D", STOCK_ACTIVE).raw("84 C9").je("done")   # battles only
             a._rel("8B 0D", STOCK_LAST_ID)        # mov ecx, [last]
-            a.raw("81 F9" + u32(ID_MAX)).ja("done")
+            a.raw("81 F9" + u32(id_max)).ja("done")
             a._rel("48 8D 15", limits_va)
             a.raw("0F B6 14 0A 85 D2").je("done")    # movzx edx,[rdx+rcx]; test edx,edx
             a.raw("48 85 DB").je("done")          # no result slot

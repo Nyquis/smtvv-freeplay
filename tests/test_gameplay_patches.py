@@ -99,6 +99,22 @@ def test_refill_guard_refuses_unknown_layout():
     assert gp.patch_refill(data, 0, 0) is None
 
 
+def test_refill_precomputed_ids_skip_the_usebattle_scan():
+    base = 0x140002000
+    code = gp._refill_step(None, False, 0x140001000)(gp.Asm(base)).build()
+    targets = set()
+    for index in range(len(code) - 4):
+        if code[index] == 0xE8:
+            target = base + index + 5 + struct.unpack_from("<i", code, index + 1)[0]
+            targets.add(target)
+    assert gp.ITEM_IS_USEBATTLE not in targets
+    assert gp.ITEM_IS_GOTTEN in targets
+    assert gp.ITEM_GET_MAX in targets
+    assert gp.ITEM_GET_NUM in targets
+    assert gp.ITEM_GET in targets
+    assert bytes.fromhex("0fb633") in code  # movzx esi, byte [rbx]
+
+
 def test_jump_guard_refuses_unknown_layout():
     data = bytearray(0xB00000)
     assert gp.patch_jump(data, 0, 0) is None
