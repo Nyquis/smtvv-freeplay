@@ -1586,7 +1586,7 @@ def main() -> None:
                 next_cave_off = main_side[0]
                 patch_num += 1
                 print(f"\n  [{patch_num}/{total}] Post-Battle Refresh")
-                print("    HP/MP         : restored on the first field tick")
+                print("    HP/MP         : restored after the battle, on the field")
                 ok("refresh")
 
     if gameplay_patches.DEFERRED_STEPS:

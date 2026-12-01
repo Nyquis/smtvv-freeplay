@@ -17,12 +17,12 @@ the camp item list widget with its "count == max" colour check turned into
 "count >= max".
 
 When a battle enters E_BTL_STEP_PRE, the stock above each item's normal limit
-is recorded as an excess amount. While the battle runs, ItemGetNum reports the
-real count minus that excess and ItemIsGotten reports false when the visible
-count reaches zero, so the battle menus hide the item at 0 without moving the
-real stack. At the end steps the excess is dropped, so the camp menus see the
-real stock again. Leftovers from a battle that ended without its end step are
-recomputed at the next PRE.
+is taken out of the real inventory with ItemErase and remembered per item, so
+the battle sees only the normal carry limit and the item really cannot be used
+past it. At the end steps the set-aside stock is written back into the item
+manager in one loop, with counts clamped to 99 and the obtained flag set; any
+leftover from a battle that ended without its end step is restored at the next
+PRE.
 """
 
 from __future__ import annotations

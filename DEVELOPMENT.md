@@ -3,6 +3,11 @@
 Developer setup for the SMT5V Freeplay patch bundle. End users should read
 [INSTALL.md](INSTALL.md) instead — they never need pixi.
 
+Reverse-engineering notes — hook maps, item-manager and code-cave offsets,
+design history for Stockpile and Post-Battle Refresh, and the Superjump hook
+map — are in [docs/research.md](docs/research.md). Record new findings there,
+not in this file.
+
 ## Requirements
 
 - [pixi](https://pixi.sh) 0.59 or newer on `PATH`.
