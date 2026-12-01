@@ -381,14 +381,18 @@ TURN_ORIG = bytes.fromhex("f30f59876c010000")
 
 ARC_SITE = 0x140A6C8C6  # rising arc: movss xmm3,[rdi+254h]
 ARC_ORIG = bytes.fromhex("f30f109f54020000")
-# This site is reached by JMP, not CALL. The cave assumes the surrounding
-# function has RSP 0 mod 16 before its 7 pushes + sub rsp,0A8h. That holds on
-# the current build; a future function-layout change needs this rechecked.
+# Reached by JMP, not CALL. TryJump's owner prologue (push rbp; push rdi;
+# sub rsp,378h) leaves RSP 0 mod 16, so this hook's own frame (7 pushes plus
+# sub rsp,0A8h) keeps the IAT calls aligned. Verified on the analysed build;
+# recheck it if the surrounding function is ever recompiled.
 
-# Rising speed is velocityJump + 2*0.5*gravityJump*t (1550 - 4000*t by
-# default). While jump is held the arc time is clamped here, giving a steady
-# climb of about 1070 units/s.
+# The rising branch derives the frame's height delta from m_JumpTime, the
+# take-off velocity at +248h and the gravity term at +244h, then advances the
+# time. Holding jump pins the time here, so the climb rate stays fixed instead
+# of arcing back down.
 HOLD_ARC_TIME = 0.12
+JUMP_ENABLE_FLAGS = (0x241, 0x242, 0x243)  # bEnableJump*
+PM_JUMP_BASE = (0x258, 0x25C, 0x260)  # jump base height, written by TryJump
 
 IAT_GET_FOREGROUND_WINDOW = 0x1549AF7A8
 IAT_GET_WINDOW_THREAD_PID = 0x1549AF878
@@ -440,7 +444,105 @@ JUMP_SITES = (
 )
 
 
+def _u32(value: int) -> str:
+    return struct.pack("<I", value).hex()
+
+
+def _midair_takeoff(_site_va: int, base_va: int) -> bytes:
+    """TryJump hook: allow a take-off while airborne.
+
+    TryJump calls its owner's CanJump virtual and gives up when that returns 0.
+    The hook repeats the call; on the airborne path it leaves the state a ground
+    take-off would produce and returns 0, so TryJump's own epilogue keeps it.
+    The site itself needs no address: the replayed call is indirect.
+    """
+    a = Asm(base_va)
+    a.raw("48 83 EC 28 FF 90 70 05 00 00 48 83 C4 28")  # sub rsp,28h; call; add
+    a.raw("84 C0").jne("ret")  # grounded: the original path runs
+    a.raw("80 BB" + _u32(PM_ON_GROUND) + "00").jne("fail")
+    for flag in JUMP_ENABLE_FLAGS:
+        a.raw("80 BB" + _u32(flag) + "00").je("fail")
+    a.raw("C6 83" + _u32(PM_JUMPING) + "01")
+    a.raw("C6 83" + _u32(PM_TAKEOFF) + "01")
+    a.raw("C7 83" + _u32(PM_JUMP_TIME) + struct.pack("<f", HOLD_ARC_TIME).hex())
+    a.raw("C7 83" + _u32(PM_AIR_TIME) + "00000000")
+    a.raw("48 8B 83 B0000000")  # mov rax,[rbx+B0h]
+    a.raw("F3 0F 10 80 D8010000")  # movss xmm0,[rax+1D8h]
+    for offset in PM_JUMP_BASE:
+        a.raw("F3 0F 11 83" + _u32(offset))
+    a.label("fail")
+    a.raw("31 C0")
+    a.label("ret")
+    a.raw("C3")
+    return a.build()
+
+
+def _held_jump_input(a: Asm, held: str, skip: str) -> None:
+    """Emit the jump-button test. Control reaches `held` only while pressed."""
+    a._rel("FF15", IAT_GET_FOREGROUND_WINDOW)
+    a.raw("48 85 C0").je(skip)  # no foreground window
+    a.raw("48 89 C1 48 8D 54 24 30")._rel("FF15", IAT_GET_WINDOW_THREAD_PID)
+    a._rel("FF15", IAT_GET_CURRENT_PID)
+    a.raw("3B 44 24 30").jne(skip)  # another application is focused
+    a.raw("B9" + _u32(VK_SPACE))._rel("FF15", IAT_GET_ASYNC_KEY_STATE)
+    a.raw("66 A9 0080").jne(held)  # Space
+    a.raw("31 C9 48 8D 54 24 20")._rel("FF15", IAT_XINPUT_GET_STATE)
+    a.raw("85 C0").jne(skip)  # no pad on index 0
+    a.raw("0F B7 44 24 24")  # wButtons
+    a.raw("A9" + _u32(XINPUT_A_OR_B)).je(skip)
+
+
+def _hold_arc(site_va: int, base_va: int) -> bytes:
+    """Rising-arc hook: pin m_JumpTime while jump is held."""
+    a = Asm(base_va)
+    a.raw("50 51 52 4150 4151 4152 4153")  # save volatiles
+    a.raw("48 81 EC A8000000")
+    for i in range(6):  # movdqu [rsp+40h+i*16], xmmi
+        a.raw(f"F3 0F 7F {0x84 | (i << 3):02X} 24" + _u32(0x40 + 16 * i))
+    # Only a time past the clamp point can change, so the input checks are
+    # skipped for the rest of the rise.
+    a.raw("F3 0F 10 87" + _u32(PM_JUMP_TIME))
+    a.rip("0F 2F 05", "t")  # comiss xmm0, HOLD_ARC_TIME
+    a._rel("0F86", "restore")  # t <= HOLD_ARC_TIME: leave it alone
+    _held_jump_input(a, held="held", skip="restore")
+    a.label("held")
+    a.rip("F3 0F 10 05", "t")
+    a.raw("F3 0F 11 87" + _u32(PM_JUMP_TIME))
+    a.raw("C7 87" + _u32(PM_AIR_TIME) + "00000000")
+    a.label("restore")
+    for i in range(6):
+        a.raw(f"F3 0F 6F {0x84 | (i << 3):02X} 24" + _u32(0x40 + 16 * i))
+    a.raw("48 81 C4 A8000000")
+    a.raw("415B 415A 4159 4158 5A 59 58")
+    a.raw(ARC_ORIG.hex())
+    a.jmp(site_va + 8)
+    a.f32("t", HOLD_ARC_TIME)
+    return a.build()
+
+
+def _air_speed(site_va: int, base_va: int) -> bytes:
+    """Airborne max speed hook. The site only runs off the ground."""
+    a = Asm(base_va)
+    a.raw(AIRSPEED_ORIG.hex())
+    a.rip("F3 0F 59 05", "k")
+    a.jmp(site_va + 8)
+    a.f32("k", AIR_SPEED_MUL)
+    return a.build()
+
+
+def _air_control(site_va: int, base_va: int, original: bytes, multiplier: float) -> bytes:
+    """Scale a movement tuning value, but only while airborne."""
+    a = Asm(base_va)
+    a.raw(original.hex())
+    a.raw("80 BF" + _u32(PM_ON_GROUND) + "00").jne("back")
+    a.rip("F3 0F 59 05", "k")
+    a.label("back").jmp(site_va + 8)
+    a.f32("k", multiplier)
+    return a.build()
+
+
 def patch_jump(data: bytearray, cave_off: int, cave_end: int) -> int | None:
+    """Install the hold-to-rise and air-control hooks, or None if a site moved."""
     if iat_missing(
         "GetForegroundWindow",
         "GetWindowThreadProcessId",
@@ -458,100 +560,24 @@ def patch_jump(data: bytearray, cave_off: int, cave_end: int) -> int | None:
             return None
         site_va[site] = va(offset)
 
-    def u32(v):
-        return struct.pack("<I", v).hex()
+    def interp(s: int, base: int) -> bytes:
+        return _air_control(s, base, INTERP_ORIG, AIR_INTERP_MUL)
 
-    # Mid-air Jump(): start rising from the current height.
-    a = Asm(va(cave_off))
-    a.raw("48 83 EC 28 FF 90 70 05 00 00 48 83 C4 28")  # original grounded check
-    a.raw("84 C0").jne("ret")
-    a.raw("80 BB" + u32(PM_ON_GROUND) + "00").jne("fail")
-    for flag in (0x241, 0x242, 0x243):  # bEnableJump*
-        a.raw("80 BB" + u32(flag) + "00").je("fail")
-    a.raw("C6 83" + u32(PM_JUMPING) + "01")
-    a.raw("C6 83" + u32(PM_TAKEOFF) + "01")
-    a.raw("C7 83" + u32(PM_JUMP_TIME) + struct.pack("<f", HOLD_ARC_TIME).hex())
-    a.raw("C7 83" + u32(PM_AIR_TIME) + "00000000")
-    a.raw("48 8B 83 B0000000")  # mov rax,[rbx+B0h]
-    a.raw("F3 0F 10 80 D8010000")  # movss xmm0,[rax+1D8h]
-    for o in (0x258, 0x25C, 0x260):  # jump base height
-        a.raw("F3 0F 11 83" + u32(o))
-    a.label("fail")
-    a.raw("31 C0")
-    a.label("ret")
-    a.raw("C3")
-    dest = va(cave_off)
-    cave_off = _place(data, cave_off, cave_end, a.build())
-    _jmp_site(data, site_va[JUMP_VCALL_SITE], dest, 6, opcode=0xE8)
+    def turn(s: int, base: int) -> bytes:
+        return _air_control(s, base, TURN_ORIG, AIR_TURN_MUL)
 
-    # Rising arc tick: while jump (Space, or pad A/B) is held in the focused
-    # game window, keep the arc time at HOLD_ARC_TIME so the climb continues.
-    a = Asm(va(cave_off))
-    a.raw("50 51 52 4150 4151 4152 4153")  # save volatiles
-    a.raw("48 81 EC A8000000")
-    for i in range(6):  # movdqu [rsp+40h+i*16], xmmi
-        a.raw(f"F3 0F 7F {0x84 | (i << 3):02X} 24" + u32(0x40 + 16 * i))
-    a._rel("FF15", IAT_GET_FOREGROUND_WINDOW)
-    a.raw("48 85 C0").je("restore")
-    a.raw("48 89 C1 48 8D 54 24 30")._rel("FF15", IAT_GET_WINDOW_THREAD_PID)
-    a._rel("FF15", IAT_GET_CURRENT_PID)
-    a.raw("3B 44 24 30").jne("restore")
-    a.raw("B9" + u32(VK_SPACE))._rel("FF15", IAT_GET_ASYNC_KEY_STATE)
-    a.raw("66 A9 0080").jne("held")
-    a.raw("31 C9 48 8D 54 24 20")._rel("FF15", IAT_XINPUT_GET_STATE)
-    a.raw("85 C0").jne("restore")
-    a.raw("0F B7 44 24 24")  # wButtons
-    a.raw("A9" + u32(XINPUT_A_OR_B)).je("restore")
-    a.label("held")
-    a.raw("F3 0F 10 87" + u32(PM_JUMP_TIME))
-    a.rip("0F 2F 05", "t")  # comiss xmm0, T
-    a._rel("0F86", "restore")  # t <= T: keep
-    a.rip("F3 0F 10 05", "t")
-    a.raw("F3 0F 11 87" + u32(PM_JUMP_TIME))
-    a.raw("C7 87" + u32(PM_AIR_TIME) + "00000000")
-    a.label("restore")
-    for i in range(6):
-        a.raw(f"F3 0F 6F {0x84 | (i << 3):02X} 24" + u32(0x40 + 16 * i))
-    a.raw("48 81 C4 A8000000")
-    a.raw("415B 415A 4159 4158 5A 59 58")
-    a.raw(ARC_ORIG.hex())
-    a.jmp(site_va[ARC_SITE] + 8)
-    a.f32("t", HOLD_ARC_TIME)
-    dest = va(cave_off)
-    cave_off = _place(data, cave_off, cave_end, a.build())
-    _jmp_site(data, site_va[ARC_SITE], dest, 8)
-
-    # Airborne max speed x1.5 (this branch only runs off the ground).
-    a = Asm(va(cave_off))
-    a.raw(AIRSPEED_ORIG.hex())
-    a.rip("F3 0F 59 05", "k")
-    a.jmp(site_va[AIRSPEED_SITE] + 8)
-    a.f32("k", AIR_SPEED_MUL)
-    dest = va(cave_off)
-    cave_off = _place(data, cave_off, cave_end, a.build())
-    _jmp_site(data, site_va[AIRSPEED_SITE], dest, 8)
-
-    # Input direction follows the stick much faster in the air.
-    a = Asm(va(cave_off))
-    a.raw(INTERP_ORIG.hex())
-    a.raw("80 BF" + u32(PM_ON_GROUND) + "00").jne("back")
-    a.rip("F3 0F 59 05", "k")
-    a.label("back").jmp(site_va[INTERP_SITE] + 8)
-    a.f32("k", AIR_INTERP_MUL)
-    dest = va(cave_off)
-    cave_off = _place(data, cave_off, cave_end, a.build())
-    _jmp_site(data, site_va[INTERP_SITE], dest, 8)
-
-    # Turn rate: undo the airborne rotation damping.
-    a = Asm(va(cave_off))
-    a.raw(TURN_ORIG.hex())
-    a.raw("80 BF" + u32(PM_ON_GROUND) + "00").jne("back")
-    a.rip("F3 0F 59 05", "k")
-    a.label("back").jmp(site_va[TURN_SITE] + 8)
-    a.f32("k", AIR_TURN_MUL)
-    dest = va(cave_off)
-    cave_off = _place(data, cave_off, cave_end, a.build())
-    _jmp_site(data, site_va[TURN_SITE], dest, 8)
+    # (site, bytes replaced at the site, opcode, cave builder)
+    hooks = (
+        (JUMP_VCALL_SITE, 6, 0xE8, _midair_takeoff),
+        (ARC_SITE, 8, 0xE9, _hold_arc),
+        (AIRSPEED_SITE, 8, 0xE9, _air_speed),
+        (INTERP_SITE, 8, 0xE9, interp),
+        (TURN_SITE, 8, 0xE9, turn),
+    )
+    for site, length, opcode, build in hooks:
+        dest = va(cave_off)
+        cave_off = _place(data, cave_off, cave_end, build(site_va[site], dest))
+        _jmp_site(data, site_va[site], dest, length, opcode=opcode)
     return cave_off
 
 

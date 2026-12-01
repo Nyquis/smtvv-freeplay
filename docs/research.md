@@ -224,30 +224,54 @@ Component offsets: `+0x1C8` on-ground, `+0x250` jumping, `+0x251` take-off,
 `+0x254` jump time, `+0x24C` air time, `+0x241..0x243` `bEnableJump*`,
 `+0x258/+0x25C/+0x260` jump base height.
 
-`HOLD_ARC_TIME` is 0.12 s. The rising arc is
-`velocityJump + 0.5*gravityJump*t` (1550 - 4000t by default), so clamping the
-arc time just past the apex gives a steady climb of about 1070 units/s.
+`HOLD_ARC_TIME` is 0.12 s. The rising branch computes the frame's height delta
+from `m_JumpTime`, the take-off velocity at `+0x248` and a gravity term at
+`+0x244`, then advances `m_JumpTime` by the frame delta. Pinning the time at
+0.12 s therefore pins the climb rate instead of letting the arc fall back to
+earth.
 
 Input polling reads `GetForegroundWindow`, compares its thread's PID with
 `GetCurrentProcessId`, then checks `GetAsyncKeyState(VK_SPACE)` and
 `XInputGetState(0).wButtons & (A|B)`. It runs on every arc tick, which is the
 main cost.
 
-### Constraints and open issues
+### Constraints and open quirks
 
-- The arc hook replaces an 8-byte instruction at a **JMP** target, and its
-  prologue assumes `RSP % 16 == 0` before the caller's 7 pushes plus
-  `sub rsp,0A8h`. That holds on the analysed build only; a layout change needs
-  the assumption rechecked.
-- The take-off hook writes `m_IsJumping`, `m_bTakeoff`, jump time, air time and
-  the base height after the guarded `Jump()` path. The original function may
-  overwrite some of these immediately afterwards; this is the first place to
-  look for reported double-jump and height-snap bugs.
-- Focus/input polling happens even when the arc is already past `HOLD_ARC_TIME`,
-  so a cheaper check order would reduce the per-tick cost.
-- The air-speed, interp and turn hooks trust fixed component offsets and the
-  register in use at the site (`rcx` vs `rdi`); they are unverified across
-  characters and movement states.
+Verified against the analysed build:
+
+- The jump site is `call [rax+570h]` inside `TryJump` (`0x140A68690`). The cave
+  replays the call, and on the mid-air path returns `al = 0`, so the original
+  code takes its `jz` epilogue (`0x140A6870C`) and leaves the hook's state
+  intact. On the ground path it returns the virtual call's own `al = 1`, so the
+  original take-off runs unchanged.
+- The arc site is only reached when `m_IsJumping` and `m_bTakeoff` are both
+  nonzero, and it computes the height delta from `m_JumpTime`. The hook sets
+  both flags for a mid-air take-off so that this branch runs.
+- `m_bTakeoff` is normally raised by a small helper at `0x140A68720`
+  (`if (jumping && !takeoff) { takeoff = 1; jumpTime = 0; }`) once the ground
+  take-off becomes airborne. The hook skips it because the character is
+  already airborne.
+- Stack alignment holds. `TryJump` is `mov rax,rsp; push rbp; push rdi;
+  sub rsp,378h` (RSP 0 mod 16 in the body), and the arc function is entered by
+  JMP, so the cave's 7 pushes + `sub rsp,0A8h` also leaves RSP 0 mod 16 for its
+  IAT calls.
+- The arc hook saves ambient `xmm0-5`; `xmm6-15` are nonvolatile across the
+  IAT calls.
+
+Known quirks rather than corrections:
+
+- Only `XInputGetState(0)` is queried, and both A and B count as jump, so a
+  controller on another index is not seen and holding B keeps the climb going.
+- The hook answers the mid-air case itself instead of asking the owner's
+  virtual `CanJump` (`[rax+570h]`), so any state that the virtual would refuse
+  (scripted sequences, non-standard movement modes) is not consulted.
+- The clamp resets `m_AirTime` on every held frame, which keeps the character
+  "just took off" for anything that reads air time.
+
+The clamp test runs before the input poll, so only frames whose time can
+actually change pay for the four IAT calls. `tests/test_jump.py` pins the
+replayed instructions, the two return paths, the airborne gate and the jump
+back past each patched site.
 
 ## Verification
 
